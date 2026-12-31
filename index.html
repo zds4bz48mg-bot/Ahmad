@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Orb">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Orb</title>
+<style>
+*{box-sizing:border-box;font-family:-apple-system,sans-serif}
+body{margin:0;background:#000;color:#eee;height:100dvh;display:flex;flex-direction:column;gap:10px;padding:max(12px,env(safe-area-inset-top)) 14px max(12px,env(safe-area-inset-bottom))}
+button,input{font-size:16px;border:0;border-radius:22px;padding:11px 16px;background:#161618;color:#eee}
+#gear{align-self:flex-end}
+#orb{width:160px;height:160px;border-radius:50%;margin:6px auto;flex:none;padding:0;background:conic-gradient(#5e5ce6,#32d4de,#bf5af2,#5e5ce6);filter:blur(5px);animation:s 9s linear infinite}
+#orb.on{animation:s 2s linear infinite,p 1s ease-in-out infinite alternate}
+@keyframes s{to{rotate:360deg}}@keyframes p{to{scale:1.1}}
+@media(prefers-reduced-motion:reduce){#orb,#orb.on{animation:none}}
+#st{text-align:center;color:#888}
+#log{flex:1;overflow:auto}
+#log>*{display:block;margin:8px 0;padding:10px 14px;border-radius:16px;white-space:pre-wrap;width:fit-content;max-width:90%}
+.me{background:#1c1c1e;margin-inline-start:auto!important}
+#log a{background:#5e5ce6;color:#fff;text-decoration:none}
+form{display:flex;gap:8px}#in{flex:1;min-width:0}
+</style>
+<button id="gear">الإعدادات</button>
+<button id="orb" aria-label="تكلّم"></button>
+<div id="st">اكبس على الدائرة واحكي</div>
+<div id="log" aria-live="polite"></div>
+<form id="f"><input id="in" placeholder="أو اكتب هون" dir="auto"><button>إرسال</button></form>
+<script>
+const $=id=>document.getElementById(id);
+const get=k=>{try{return localStorage.getItem(k)||''}catch{return ''}};
+const set=(k,v)=>{try{localStorage.setItem(k,v)}catch{}};
+let key=get('key'),prev=null,live=false,busy=false,ctx,src,stream,linked=false;
+
+function add(text,cls){const d=document.createElement('div');d.textContent=text;d.className=cls||'';d.dir='auto';$('log').append(d);d.scrollIntoView();}
+function link(label,url){const a=document.createElement('a');a.href=url;a.textContent=label;$('log').append(a);a.scrollIntoView();linked=true;return 'A button is now shown. The user must tap it; nothing has happened yet.';}
+function state(t,on){$('st').textContent=t;$('orb').className=on?'on':'';}
+
+$('gear').onclick=()=>{
+  const k=prompt('مفتاح OpenAI API (بيتخزن على هالجهاز). اتركه فاضي ليضل متل ما هو.');
+  if(k){key=k.trim();set('key',key)}
+  if(get('mem')&&confirm('أمسح التفضيلات المحفوظة؟'))set('mem','');
+};
+
+async function api(path,body){
+  const form=body instanceof FormData;
+  const r=await fetch('https://api.openai.com/v1/'+path,{method:'POST',headers:{Authorization:'Bearer '+key,...(form?{}:{'Content-Type':'application/json'})},body:form?body:JSON.stringify(body)});
+  if(!r.ok)throw Error((await r.text()).slice(0,300));
+  return r;
+}
+const tool=(name,description,...p)=>({type:'function',name,description,strict:false,parameters:{type:'object',required:p,properties:Object.fromEntries(p.map(k=>[k,{type:'string'}]))}});
+const tools=[
+  tool('open_link','Offer a button opening an https URL, e.g. YouTube search, Google search, instagram.com','label','url'),
+  tool('message','Offer a prefilled message. app is sms or whatsapp; phone with country code, or empty if unknown','app','phone','text'),
+  tool('shortcut','Offer a button running an Apple Shortcut. OrbAlarm input: a time like "7:00 AM". OrbReminder input: "title|date and time"','name','input'),
+  tool('remember','Save a preference the user explicitly asks you to remember','fact')
+];
+function act(n,a){
+  if(n==='open_link')return a.url.startsWith('https://')?link(a.label,a.url):'ERROR: only https';
+  if(n==='message'){const t=encodeURIComponent(a.text),p=a.phone.replace(/[^\d+]/g,'');
+    add(a.text);
+    return link(a.app==='whatsapp'?'افتح واتساب':'افتح الرسائل',a.app==='whatsapp'?`https://wa.me/${p.replace('+','')}?text=${t}`:`sms:${p}&body=${t}`);}
+  if(n==='shortcut')return link('نفّذ: '+a.input,`shortcuts://run-shortcut?name=${encodeURIComponent(a.name)}&input=text&text=${encodeURIComponent(a.input)}`);
+  if(n==='remember'){set('mem',get('mem')+a.fact+'; ');return 'Saved';}
+  return 'ERROR: unknown tool';
+}
+async function ask(text){
+  add(text,'me');state('عم فكّر',true);
+  let input=[{role:'user',content:text}];
+  for(let i=0;i<6;i++){
+    const res=await(await api('responses',{model:'gpt-6.2-sol',previous_response_id:prev,input,tools,
+      instructions:`You are Orb, a warm, brief assistant in an iPhone web app. Reply in the user's language and dialect (Lebanese, Syrian or English). You cannot read contacts or control apps; you only offer buttons. Never claim something was done. Now: ${new Date().toString()}. Preferences: ${get('mem')}`})).json();
+    prev=res.id;
+    input=res.output.filter(o=>o.type==='function_call').map(c=>{let out;try{out=act(c.name,JSON.parse(c.arguments))}catch(e){out='ERROR: '+e.message}return{type:'function_call_output',call_id:c.call_id,output:out}});
+    if(!input.length){const reply=res.output.flatMap(o=>o.content||[]).map(c=>c.text||'').join('');add(reply);return reply;}
+  }
+  prev=null;return '';
+}
+function record(){
+  return new Promise(done=>{
+    const rec=new MediaRecorder(stream),chunks=[],node=ctx.createAnalyser(),mic=ctx.createMediaStreamSource(stream),buf=new Float32Array(node.fftSize);
+    mic.connect(node);let heard=false,quiet=0,total=0;
+    rec.ondataavailable=e=>chunks.push(e.data);
+    rec.onstop=()=>{clearInterval(timer);mic.disconnect();done(heard&&live?new Blob(chunks,{type:rec.mimeType}):null)};
+    rec.start();
+    const timer=setInterval(()=>{node.getFloatTimeDomainData(buf);total+=.1;
+      if(Math.hypot(...buf)/Math.sqrt(buf.length)>.02){heard=true;quiet=0}else quiet+=.1;
+      if(!live||total>45||(heard&&quiet>1.4)||(!heard&&total>8))rec.stop();},100);
+  });
+}
+async function speak(t){
+  if(!t)return;state('عم احكي',true);
+  const r=await api('audio/speech',{model:'gpt-4o-mini-tts',voice:'coral',input:t});
+  const audio=await ctx.decodeAudioData(await r.arrayBuffer());
+  if(!live)return;
+  await new Promise(done=>{src=ctx.createBufferSource();src.buffer=audio;src.connect(ctx.destination);src.onended=done;src.start()});
+}
+function stop(){live=false;try{src&&src.stop()}catch{}stream&&stream.getTracks().forEach(t=>t.stop());state('اكبس على الدائرة واحكي')}
+$('orb').onclick=async()=>{
+  if(live)return stop();
+  if(!key)return $('gear').click();
+  if(busy)return;busy=live=true;
+  try{
+    ctx=ctx||new AudioContext();await ctx.resume();
+    stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    while(live){
+      state('عم اسمعك',true);
+      const blob=await record();if(!blob)break;
+      state('عم فكّر',true);
+      const f=new FormData();f.append('model','gpt-transcribe');f.append('file',blob,blob.type.includes('mp4')?'a.mp4':'a.webm');
+      const {text}=await(await api('audio/transcriptions',f)).json();
+      if(!text)continue;
+      linked=false;
+      const reply=await ask(text);
+      if(live)await speak(reply);
+      if(linked)break;
+    }
+  }catch(e){add('صار خطأ: '+e.message)}
+  busy=false;stop();
+};
+$('f').onsubmit=async e=>{
+  e.preventDefault();const t=$('in').value.trim();
+  if(!key)return $('gear').click();
+  if(!t||busy)return;busy=true;$('in').value='';
+  try{await ask(t)}catch(err){add('صار خطأ: '+err.message)}
+  busy=false;state('اكبس على الدائرة واحكي');
+};
+</script>
